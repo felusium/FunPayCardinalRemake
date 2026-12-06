@@ -110,4 +110,6 @@ def format_rub_as_display(amount: int | float, config: ConfigParser | None = Non
 
 
 def format_balance_short(balance, config: ConfigParser | None = None) -> str:
+    if balance is None or balance.total_rub is None:
+        return "?"
     return format_rub_as_display(balance.total_rub, config, False)

@@ -1,4 +1,4 @@
-﻿"""
+"""
 В данном модуле реализован загрузчик файлов из телеграм чата.
 """
 
@@ -34,6 +34,10 @@ def check_file(tg: TGBot, msg: types.Message, type_: Literal["py", "cfg", "json"
     """
     if not msg.document:
         tg.bot.send_message(msg.chat.id, "❌ Файл не знайдено.")
+        return False
+    if not cardinal_tools.is_safe_file_name(msg.document.file_name):
+        tg.bot.send_message(msg.chat.id, "❌ Недопустимое имя файла: оно не должно содержать путь "
+                                         "и символы <code>\\ / : * ? \" &lt; &gt; |</code>.")
         return False
     if not any((msg.document.file_name.endswith(".cfg"), msg.document.file_name.endswith(".txt"),
                 msg.document.file_name.endswith(".py"), msg.document.file_name.endswith(".json"))):
@@ -97,28 +101,31 @@ def init_uploader(cardinal: Cardinal):
         tg.clear_state(m.chat.id, m.from_user.id, True)
         if not check_file(tg, m, type_="txt"):
             return
-        with cardinal_tools.get_products_file_lock(f"storage/products/{m.document.file_name}"):
-            if not download_file(tg, m, m.document.file_name,
-                                 custom_path=f"storage/products"):
+        file_name = m.document.file_name
+        with cardinal_tools.get_products_file_lock(f"storage/products/{file_name}"):
+            if not download_file(tg, m, file_name, custom_path=f"storage/products"):
                 return
 
         try:
-            products_count = cardinal_tools.count_products(f"storage/products/{utils.escape(m.document.file_name)}")
+            products_count = cardinal_tools.count_products(f"storage/products/{file_name}")
         except:
             bot.send_message(m.chat.id, "❌ Сталася помилка при підрахунку товарів.")
             logger.debug("TRACEBACK", exc_info=True)
             return
 
-        file_number = os.listdir("storage/products").index(m.document.file_name)
+        files = cardinal_tools.products_files()
+        file_number = files.index(file_name) if file_name in files else 0
+        offset = file_number - 4 if file_number - 4 > 0 else 0
 
         keyboard = types.InlineKeyboardMarkup() \
-            .add(Button("✏️ Редагувати файл", callback_data=f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:0"))
+            .add(Button("✏️ Редагувати файл", callback_data=f"{CBT.EDIT_PRODUCTS_FILE}:{file_number}:{offset}:"
+                                                              f"{cardinal_tools.products_file_tag(file_name)}"))
 
         logger.info(f"Користувач $MAGENTA@{m.from_user.username} (id: {m.from_user.id})$RESET "
-                    f"завантажив у бота файл із товарами $YELLOWstorage/products/{m.document.file_name}$RESET.")
+                    f"завантажив у бота файл із товарами $YELLOWstorage/products/{file_name}$RESET.")
 
         bot.send_message(m.chat.id,
-                         f"✅ Файл із товарами <code>storage/products/{m.document.file_name}</code> успішно завантажено. "
+                         f"✅ Файл із товарами <code>storage/products/{utils.escape(file_name)}</code> успішно завантажено. "
                          f"Товарів у файлі: <code>{products_count}.</code>",
                          reply_markup=keyboard)
 
@@ -248,7 +255,7 @@ def init_uploader(cardinal: Cardinal):
         tg.clear_state(m.chat.id, m.from_user.id, True)
         if not check_file(tg, m, type_="py"):
             return
-        if not download_file(tg, m, f"{utils.escape(m.document.file_name)}", custom_path="plugins"):
+        if not download_file(tg, m, m.document.file_name, custom_path=f"plugins"):
             return
 
         logger.info(f"[IMPORTANT] Користувач $MAGENTA@{m.from_user.username} (id: {m.from_user.id})$RESET "
@@ -278,19 +285,19 @@ def init_uploader(cardinal: Cardinal):
             file_info = tg.bot.get_file(photo.file_id)
             file = tg.bot.download_file(file_info.file_path)
             image_id = cardinal.account.upload_image(file, type_="chat")
-            result = cardinal.send_message(chat_id, f"$photo={image_id}", username)
+            result = cardinal.send_message(utils.resolve_chat_ref(cardinal.account, chat_id), f"$photo={image_id}", username)
             if not result:
                 raise Exception("Немає повідомлень")
             tg.bot.reply_to(m, f'✅ Повідомлення відправлено в переписку '
-                               f'<a href="https://funpay.com/chat/?node={chat_id}">{username}</a>.',
-                            reply_markup=keyboards.reply(chat_id, username, again=True))
+                               f'<a href="{utils.chat_link(cardinal.account, chat_id)}">{username}</a>.',
+                            reply_markup=keyboards.reply(chat_id, username, again=True, account=cardinal.account))
         except:
             logger.warning("Сталася помилка при відправленні зображення.")
             logger.debug("TRACEBACK", exc_info=True)
             tg.bot.reply_to(m, f'❌ Не вдалося відправити повідомлення в переписку '
-                               f'<a href="https://funpay.com/chat/?node={chat_id}">{username}</a>. '
+                               f'<a href="{utils.chat_link(cardinal.account, chat_id)}">{username}</a>. '
                                f'Детальніше у файлі <code>logs/log.log</code>',
-                            reply_markup=keyboards.reply(chat_id, username, again=True))
+                            reply_markup=keyboards.reply(chat_id, username, again=True, account=cardinal.account))
             return
 
     def upload_image(m: types.Message, type_: Literal["chat", "offer"] = "chat"):

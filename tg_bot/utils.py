@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from cardinal import Cardinal
+    from FunPayAPI.account import Account
 
 from telebot.types import InlineKeyboardMarkup as K, InlineKeyboardButton as B
 import configparser
@@ -18,6 +19,7 @@ import json
 import time
 import Utils.cardinal_tools
 from Utils import currency
+from FunPayAPI.common.utils import interlocutor_id_from_node_name, node_name_from_ids
 from tg_bot import CBT
 from locales.localizer import Localizer
 
@@ -53,6 +55,64 @@ class NotificationTypes:
     """Прочие уведомления (плагины)."""
     critical = "13"
     """Не отключаемые критически важные уведомления (только авторизованные юзеры и чаты)."""
+
+
+def is_chat_ref(value: int | str) -> bool:
+    """
+    Является ли значение токеном чата из :func:`chat_ref` (числовой ID чата или u<ID собеседника)?
+    """
+    value = str(value)
+    return value.isdigit() or (value.startswith("u") and value[1:].isdigit())
+
+
+def chat_ref(account: Account | None, chat_id: int | str) -> str:
+    """
+    Токен чата для callback_data кнопок: числовой ID чата, если он известен, иначе u<ID собеседника>
+    (из буквенного ID чата users-X-Y). Токен короткий и не упирается в лимит callback_data (64 байта).
+    Готовый токен возвращается без изменений.
+
+    :param account: аккаунт FunPay. Нужен только для буквенного ID чата.
+    :param chat_id: числовой ID чата, буквенный ID чата (users-X-Y) или готовый токен.
+
+    :raises ValueError: передан буквенный ID чата без аккаунта.
+    """
+    chat_id = str(chat_id)
+    if is_chat_ref(chat_id):
+        return chat_id
+    if account is None:
+        raise ValueError(f"Для буквенного ID чата ({chat_id}) нужен account.")
+    if chat := account.get_chat_by_node_name(chat_id):
+        return str(chat.id)
+    interlocutor_id = interlocutor_id_from_node_name(chat_id, account.id)
+    return f"u{interlocutor_id}" if interlocutor_id is not None else chat_id
+
+
+def resolve_chat_ref(account: Account | None, ref: int | str) -> int | str:
+    """
+    Чат для отправки сообщения по токену из :func:`chat_ref`: буквенный ID чата (users-X-Y).
+    Числовой ID чата остается числовым, если чата нет в списке чатов (или аккаунт не передан).
+
+    :param account: аккаунт FunPay. Без него токен u<ID собеседника> не разобрать.
+    :param ref: токен чата (старые кнопки содержат числовой ID чата - он тоже поддерживается).
+
+    :raises ValueError: передан токен u<ID собеседника> без аккаунта.
+    """
+    ref = str(ref)
+    if ref.isdigit():
+        return account.get_chat_node_name(int(ref)) if account else int(ref)
+    if is_chat_ref(ref):
+        if account is None:
+            raise ValueError(f"Для токена чата ({ref}) нужен account.")
+        return node_name_from_ids(account.id, ref[1:])
+    return ref
+
+
+def chat_link(account: Account | None, ref: int | str) -> str:
+    """
+    Ссылка на чат по токену из :func:`chat_ref`: по числовому ID чата, если он известен,
+    иначе по буквенному ID (users-X-Y) - FunPay открывает чат и по нему.
+    """
+    return f"https://funpay.com/chat/?node={resolve_chat_ref(account, ref)}"
 
 
 def load_authorized_users() -> dict[int, dict[str, bool | None | str]]:
@@ -323,28 +383,32 @@ def generate_profile_text(cardinal: Cardinal) -> str:
 
     :return: сгенерированный текст с информацией об аккаунте.
     """
-    account = cardinal.account  # locale
+    account = cardinal.account
     balance = cardinal.balance
-    total_rub = getattr(balance, "total_rub", 0) or 0
-    available_rub = getattr(balance, "available_rub", 0) or 0
-    if currency.get_display_currency(cardinal.MAIN_CFG) == "RUB":
-        return f"""{_("profile_title")}
 
-<b>{_("profile_active_orders")}:</b> <code>{account.active_sales}</code>
-<b>{_("profile_balance")}:</b>
-    <b>RUB:</b> <code>{currency.format_amount(total_rub)} ₽</code> доступно <code>{currency.format_amount(available_rub)} ₽</code>
+    def line(label: str, sign: str, total: float | None, available: float | None) -> str:
+        total_text = currency.format_amount(total) if total is not None else "?"
+        text = f"    <b>{label}:</b> <code>{total_text} {sign}</code>"
+        if available is not None:
+            text += f", {_('profile_available_label')} <code>{currency.format_amount(available)} {sign}</code>"
+        return text
 
-<i>{_("profile_updated")}:</i>  <code>{time.strftime('%H:%M:%S', time.localtime(account.last_update))}</code>"""
-
-    uah_total = currency.format_amount(currency.rub_to_uah(total_rub, cardinal.MAIN_CFG, False))
-    uah_available = currency.format_amount(currency.rub_to_uah(available_rub, cardinal.MAIN_CFG, False))
-    return f"""{_("profile_title")}
-
-<b>{_("profile_active_orders")}:</b> <code>{account.active_sales}</code>
-<b>{_("profile_balance")}:</b> 
-{_("profile_uah_balance_line", uah_total, uah_available)}
-
-<i>{_("profile_updated")}:</i>  <code>{time.strftime('%H:%M:%S', time.localtime(account.last_update))}</code>"""
+    lines = [line("RUB", "₽", balance.total_rub, balance.available_rub),
+             line("USD", "$", balance.total_usd, balance.available_usd),
+             line("EUR", "€", balance.total_eur, balance.available_eur)]
+    if currency.get_display_currency(cardinal.MAIN_CFG) == "UAH":
+        rate = currency.get_funpay_uah_rub_rate(cardinal.MAIN_CFG)
+        total = balance.total_rub * rate if balance.total_rub is not None else None
+        available = balance.available_rub * rate if balance.available_rub is not None else None
+        lines.insert(0, line("UAH", "₴", total, available))
+    if balance.deals is not None:
+        deals = currency.format_rub_as_display(balance.deals, cardinal.MAIN_CFG, False)
+        lines.append(_("profile_deals", deals))
+    updated = time.strftime('%H:%M:%S', time.localtime(account.last_update))
+    return (f"{_('profile_title')} <b><i>{escape(account.username)}</i></b>\n\n"
+            f"<b>ID:</b> <code>{account.id}</code>\n"
+            f"<b>{_('profile_balance')}:</b>\n" + "\n".join(lines) +
+            f"\n\n<i>{_('profile_updated')}:</i> <code>{updated}</code>")
 
 
 def generate_lot_info_text(lot_obj: configparser.SectionProxy) -> str:

@@ -35,6 +35,11 @@ EXCLUDED_FILES = {
     "Cardinal.ico",
     "backup.zip",
     "test.py",
+    "announcements.py",
+    "Dockerfile",
+    "docker-compose.yml",
+    ".dockerignore",
+    "delete.json",
 }
 
 EXCLUDED_SUFFIXES = {
@@ -42,11 +47,14 @@ EXCLUDED_SUFFIXES = {
     ".pyo",
     ".log",
     ".zip",
+    ".service",
 }
 
 
 def _is_excluded(path: Path) -> bool:
     name = path.name
+    if path.parent.name == "locales" and name not in {"ru.py", "uk.py", "localizer.py", "__init__.py"}:
+        return True
     return name in EXCLUDED_TOP_LEVEL or name in EXCLUDED_FILES or path.suffix.lower() in EXCLUDED_SUFFIXES
 
 
@@ -73,7 +81,9 @@ def _copy_path(src: Path, dst: Path, root: Path) -> None:
     if dst.exists():
         _remove_path(dst, root)
     if src.is_dir():
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.log", "*.zip"))
+        def ignore(directory, names):
+            return [name for name in names if _is_excluded(Path(directory) / name)]
+        shutil.copytree(src, dst, ignore=ignore)
     else:
         shutil.copy2(src, dst)
 
@@ -122,6 +132,10 @@ def update_from_github(repo: str = REPO, branch: str = BRANCH) -> str:
             raise RuntimeError(f"Не удалось скачать обновление из {', '.join(repos)}: {last_error}")
 
         with zipfile.ZipFile(zip_path) as archive:
+            for item in archive.infolist():
+                if not _safe_child(extract_dir, extract_dir / item.filename) or \
+                        (item.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise RuntimeError("Небезопасный путь в архиве обновления.")
             archive.extractall(extract_dir)
 
         source_root = _find_source_root(extract_dir)

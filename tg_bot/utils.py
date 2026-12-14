@@ -379,93 +379,6 @@ def add_navigation_buttons(keyboard_obj: K, curr_offset: int,
 
 
 
-def _profile_to_rub(cardinal: Cardinal, amount: float, currency_value) -> float | None:
-    """Переводит стоимость оплаченного заказа в рубли."""
-    from FunPayAPI.common.enums import Currency
-
-    try:
-        amount = float(amount)
-    except (TypeError, ValueError):
-        return None
-    if amount <= 0:
-        return 0.0
-
-    code = str(getattr(currency_value, "name", currency_value) or "").upper()
-    if "." in code:
-        code = code.rsplit(".", 1)[-1]
-    if code in ("RUB", "₽", "РУБ", "RUR"):
-        return amount
-    if code in ("UAH", "₴", "ГРН"):
-        rate = currency.get_funpay_uah_rub_rate(getattr(cardinal, "MAIN_CFG", None))
-        return amount / rate if rate > 0 else None
-
-    source_currency = getattr(Currency, code, None)
-    rub_currency = getattr(Currency, "RUB", None)
-    if source_currency is None or rub_currency is None:
-        return None
-    try:
-        rate = float(cardinal.get_exchange_rate(source_currency, rub_currency, min_interval=3600))
-        return amount * rate if rate > 0 else None
-    except Exception:
-        return None
-
-
-def _get_profile_pending_total(cardinal: Cardinal) -> float:
-    """Суммирует оплаченные, но ещё не закрытые продажи со всех страниц."""
-    account = cardinal.account
-    start_from = None
-    locale = None
-    subcategories = None
-    seen_ids = set()
-    total = 0.0
-
-    from FunPayAPI.common.enums import OrderStatuses
-
-    for page_index in range(25):
-        try:
-            if start_from:
-                time.sleep(0.1)
-            result = account.get_sales(
-                start_from=start_from,
-                include_paid=True,
-                include_closed=False,
-                include_refunded=False,
-                locale=locale,
-                subcategories=subcategories
-            )
-        except Exception:
-            # Не показываем неполную сумму как достоверную.
-            raise
-
-        if isinstance(result, tuple):
-            start_from = result[0] if len(result) > 0 else None
-            orders = result[1] if len(result) > 1 else []
-            locale = result[2] if len(result) > 2 else locale
-            subcategories = result[3] if len(result) > 3 else subcategories
-        else:
-            start_from, orders = None, result or []
-
-        for order in orders or []:
-            if getattr(order, "status", None) != OrderStatuses.PAID:
-                continue
-            order_id = str(getattr(order, "id", "") or "")
-            if order_id and order_id in seen_ids:
-                continue
-            if order_id:
-                seen_ids.add(order_id)
-
-            price = getattr(order, "price", None)
-            if price is None:
-                price = getattr(order, "sum", 0)
-            converted = _profile_to_rub(cardinal, price, getattr(order, "currency", None))
-            if converted is not None:
-                total += converted
-
-        if not start_from:
-            break
-    return total
-
-
 def _profile_number(value) -> str:
     try:
         return f"{int(round(float(value))):,}".replace(",", "")
@@ -501,6 +414,29 @@ def _profile_balance_rub(cardinal: Cardinal, balance_obj=None) -> float | None:
         return None
 
 
+def _profile_deals_rub(balance_obj) -> float | None:
+    """Возвращает баланс средств в сделках из того же API-ответа."""
+    value = getattr(balance_obj, "deals", None)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def set_profile_cache(cardinal: Cardinal, balance_obj) -> None:
+    """Сохраняет данные профиля, уже полученные одним запросом к API FunPay."""
+    key = _profile_cache_key(cardinal)
+    data = {
+        "balance_rub": _profile_balance_rub(cardinal, balance_obj),
+        "pending_rub": _profile_deals_rub(balance_obj),
+        "updated_at": time.time(),
+    }
+    with _PROFILE_LOCK:
+        _PROFILE_CACHE[key] = data
+
+
 def _profile_text_from_data(balance_rub, pending_rub, updated_at) -> str:
     balance_text = _profile_number(balance_rub) if balance_rub is not None else "?"
     pending_text = _profile_number(pending_rub) if pending_rub is not None else "..."
@@ -509,7 +445,8 @@ def _profile_text_from_data(balance_rub, pending_rub, updated_at) -> str:
     else:
         updated = "--:--:--"
     return (
-        f"<b>Баланс:</b> <code>{balance_text} + {pending_text}</code>\n"
+        f"<b>Баланс:</b> <code>{balance_text}</code>\n"
+        f"<b>У угодах:</b> <code>{pending_text}</code>\n"
         f"<b>Оновлено:</b> <code>{updated}</code>"
     )
 
@@ -529,39 +466,29 @@ def generate_profile_text(cardinal: Cardinal) -> str:
             data.get("balance_rub"), data.get("pending_rub"), data.get("updated_at")
         )
 
-    # При первом вызове показываем уже имеющийся в памяти баланс. Сумма заказов
-    # и время появятся после фонового обновления.
+    # При первом вызове показываем имеющийся в памяти баланс; данные сделок
+    # появятся после фонового обновления.
     return _profile_text_from_data(_profile_balance_rub(cardinal), None, None)
 
 
 def _refresh_profile_worker(cardinal: Cardinal, key: str) -> None:
-    """Обновляет баланс и оплаченные продажи в отдельном потоке."""
+    """Обновляет общий баланс и баланс сделок одним API-запросом в фоне."""
     try:
         account = cardinal.account
-        balance_rub = _profile_balance_rub(cardinal)
 
-        # /api/account/get — один запрос. Не вызываем cardinal.get_balance():
-        # он может перебирать публичные лоты и делать много дополнительных запросов.
-        try:
-            fresh_balance = account.get_api_balance()
-            fresh_value = _profile_balance_rub(cardinal, fresh_balance)
-            if fresh_value is not None:
-                balance_rub = fresh_value
-                cardinal.balance = fresh_balance
-        except Exception:
-            # Если обновить баланс не удалось, используем последний доступный в памяти.
-            pass
-
-        pending_rub = _get_profile_pending_total(cardinal)
+        # Один запрос /api/account/get возвращает и общий баланс, и баланс сделок.
+        # Не вызываем get_sales() и get_balance(): они создают дополнительные запросы.
+        fresh_balance = account.get_api_balance()
+        cardinal.balance = fresh_balance
         new_data = {
-            "balance_rub": balance_rub if balance_rub is not None else 0.0,
-            "pending_rub": pending_rub,
+            "balance_rub": _profile_balance_rub(cardinal, fresh_balance),
+            "pending_rub": _profile_deals_rub(fresh_balance),
             "updated_at": time.time(),
         }
         with _PROFILE_LOCK:
             _PROFILE_CACHE[key] = new_data
     except Exception:
-        # При ошибке не записываем неполную сумму в кеш как достоверную.
+        # При ошибке сохраняем прежний кеш, если он есть.
         new_data = None
     finally:
         with _PROFILE_LOCK:

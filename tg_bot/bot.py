@@ -560,19 +560,12 @@ class TGBot:
     def update_profile(self, c: CallbackQuery):
         new_msg = self.bot.send_message(c.message.chat.id, _("updating_profile"))
         try:
-            self.cardinal.account.get()
-            balance = self.cardinal.account.balance  # общий баланс и баланс сделок (api)
-            try:
-                # доступный к выводу баланс есть только на странице лота - дописываем его в баланс из api
-                lot_balance = self.cardinal.get_balance()
-                balance.available_rub = lot_balance.available_rub
-                balance.available_usd = lot_balance.available_usd
-                balance.available_eur = lot_balance.available_eur
-            except:
-                logger.warning("Не удалось получить доступный к выводу баланс со страницы лота.")  # locale
-                logger.debug("TRACEBACK", exc_info=True)
+            # Один запрос /api/account/get: общий баланс и баланс сделок.
+            # Не загружаем каталог и не перебираем публичные лоты ради доступного баланса.
+            balance = self.cardinal.account.get_api_balance()
             self.cardinal.balance = balance
-        except:
+            utils.set_profile_cache(self.cardinal, balance)
+        except Exception:
             self.bot.edit_message_text(_("profile_updating_error"), new_msg.chat.id, new_msg.id)
             logger.debug("TRACEBACK", exc_info=True)
             self.bot.answer_callback_query(c.id)

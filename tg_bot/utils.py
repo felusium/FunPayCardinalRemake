@@ -17,6 +17,7 @@ import datetime
 import os.path
 import json
 import time
+import threading
 import Utils.cardinal_tools
 from Utils import currency
 from FunPayAPI.common.utils import interlocutor_id_from_node_name, node_name_from_ids
@@ -423,7 +424,7 @@ def _get_profile_pending_total(cardinal: Cardinal) -> float:
     for page_index in range(25):
         try:
             if start_from:
-                time.sleep(0.25)
+                time.sleep(0.1)
             result = account.get_sales(
                 start_from=start_from,
                 include_paid=True,
@@ -472,29 +473,136 @@ def _profile_number(value) -> str:
         return "0"
 
 
-def generate_profile_text(cardinal: Cardinal) -> str:
-    """Возвращает краткую сводку баланса и суммы оплаченных заказов."""
-    balance = getattr(cardinal, "balance", None) or getattr(cardinal.account, "balance", None)
-    if balance is None:
-        balance = cardinal.account.get_api_balance()
+# /profile: долгий запрос списка продаж выполняется в фоне, а не в Telegram-обработчике.
+_PROFILE_CACHE_TTL_SECONDS = 60
+_PROFILE_CACHE = {}
+_PROFILE_REFRESHING = set()
+_PROFILE_WAITERS = {}
+_PROFILE_LOCK = threading.RLock()
 
-    # В первой части показываем общий баланс FunPay в рублях.
-    balance_rub = getattr(balance, "total_rub", None)
-    if balance_rub is None:
-        balance_rub = 0
 
+def _profile_cache_key(cardinal: Cardinal) -> str:
+    account = getattr(cardinal, "account", None)
+    account_id = getattr(account, "id", None)
+    return str(account_id if account_id is not None else id(cardinal))
+
+
+def _profile_balance_rub(cardinal: Cardinal, balance_obj=None) -> float | None:
+    if balance_obj is None:
+        balance_obj = getattr(cardinal, "balance", None)
+    if balance_obj is None:
+        balance_obj = getattr(getattr(cardinal, "account", None), "balance", None)
+    value = getattr(balance_obj, "total_rub", None)
+    if value is None:
+        return None
     try:
-        pending_rub = _get_profile_pending_total(cardinal)
-    except Exception:
-        # Если список продаж временно недоступен, не подменяем сумму нулём.
-        pending_rub = None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
-    pending_text = _profile_number(pending_rub) if pending_rub is not None else "?"
-    updated = time.strftime("%H:%M:%S", time.localtime())
+
+def _profile_text_from_data(balance_rub, pending_rub, updated_at) -> str:
+    balance_text = _profile_number(balance_rub) if balance_rub is not None else "?"
+    pending_text = _profile_number(pending_rub) if pending_rub is not None else "..."
+    if updated_at:
+        updated = time.strftime("%H:%M:%S", time.localtime(updated_at))
+    else:
+        updated = "--:--:--"
     return (
-        f"<b>Баланс:</b> <code>{_profile_number(balance_rub)} + {pending_text}</code>\n"
+        f"<b>Баланс:</b> <code>{balance_text} + {pending_text}</code>\n"
         f"<b>Оновлено:</b> <code>{updated}</code>"
     )
+
+
+def generate_profile_text(cardinal: Cardinal) -> str:
+    """Формирует профиль из кеша; никаких сетевых запросов здесь нет."""
+    key = _profile_cache_key(cardinal)
+    with _PROFILE_LOCK:
+        cached = _PROFILE_CACHE.get(key)
+        if cached:
+            data = dict(cached)
+        else:
+            data = None
+
+    if data is not None:
+        return _profile_text_from_data(
+            data.get("balance_rub"), data.get("pending_rub"), data.get("updated_at")
+        )
+
+    # При первом вызове показываем уже имеющийся в памяти баланс. Сумма заказов
+    # и время появятся после фонового обновления.
+    return _profile_text_from_data(_profile_balance_rub(cardinal), None, None)
+
+
+def _refresh_profile_worker(cardinal: Cardinal, key: str) -> None:
+    """Обновляет баланс и оплаченные продажи в отдельном потоке."""
+    try:
+        account = cardinal.account
+        balance_rub = _profile_balance_rub(cardinal)
+
+        # /api/account/get — один запрос. Не вызываем cardinal.get_balance():
+        # он может перебирать публичные лоты и делать много дополнительных запросов.
+        try:
+            fresh_balance = account.get_api_balance()
+            fresh_value = _profile_balance_rub(cardinal, fresh_balance)
+            if fresh_value is not None:
+                balance_rub = fresh_value
+                cardinal.balance = fresh_balance
+        except Exception:
+            # Если обновить баланс не удалось, используем последний доступный в памяти.
+            pass
+
+        pending_rub = _get_profile_pending_total(cardinal)
+        new_data = {
+            "balance_rub": balance_rub if balance_rub is not None else 0.0,
+            "pending_rub": pending_rub,
+            "updated_at": time.time(),
+        }
+        with _PROFILE_LOCK:
+            _PROFILE_CACHE[key] = new_data
+    except Exception:
+        # При ошибке не записываем неполную сумму в кеш как достоверную.
+        new_data = None
+    finally:
+        with _PROFILE_LOCK:
+            waiters = _PROFILE_WAITERS.pop(key, [])
+            _PROFILE_REFRESHING.discard(key)
+            cached = _PROFILE_CACHE.get(key)
+
+        if cached:
+            text = _profile_text_from_data(
+                cached.get("balance_rub"), cached.get("pending_rub"), cached.get("updated_at")
+            )
+            for bot, chat_id, message_id in waiters:
+                try:
+                    bot.edit_message_text(
+                        text, chat_id, message_id,
+                        parse_mode="HTML", disable_web_page_preview=True
+                    )
+                except Exception:
+                    pass
+
+
+def request_profile_refresh(cardinal: Cardinal, bot, chat_id: int, message_id: int) -> None:
+    """Запускает фоновое обновление /profile, не задерживая ответ команды."""
+    key = _profile_cache_key(cardinal)
+    now = time.time()
+    with _PROFILE_LOCK:
+        cached = _PROFILE_CACHE.get(key)
+        if cached and now - cached.get("updated_at", 0) < _PROFILE_CACHE_TTL_SECONDS:
+            return
+
+        _PROFILE_WAITERS.setdefault(key, []).append((bot, chat_id, message_id))
+        if key in _PROFILE_REFRESHING:
+            return
+        _PROFILE_REFRESHING.add(key)
+
+    threading.Thread(
+        target=_refresh_profile_worker,
+        args=(cardinal, key),
+        daemon=True,
+        name=f"profile-refresh-{key}"
+    ).start()
 
 
 def generate_lot_info_text(lot_obj: configparser.SectionProxy) -> str:

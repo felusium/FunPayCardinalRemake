@@ -384,9 +384,10 @@ class TGBot:
 
     def send_profile(self, m: Message):
         """
-        Отправляет статистику аккаунта.
+        Мгновенно показывает кеш профиля и обновляет его в фоне.
         """
-        self.bot.send_message(m.chat.id, utils.generate_profile_text(self.cardinal))
+        message = self.bot.send_message(m.chat.id, utils.generate_profile_text(self.cardinal))
+        utils.request_profile_refresh(self.cardinal, self.bot, m.chat.id, message.message_id)
 
     def manage_trash_filters(self, m: Message):
         """

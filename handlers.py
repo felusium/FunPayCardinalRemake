@@ -550,7 +550,14 @@ def send_new_order_notification_handler(c: Cardinal, e: NewOrderEvent, *args):
     text = _("ntfc_new_order", f"{utils.escape(e.order.description)}, {utils.escape(e.order.subcategory_name)}",
              e.order.buyer_username, price, e.order.id, delivery_info)
 
-    Thread(target=c.telegram.send_notification, args=(text, None, utils.NotificationTypes.new_order),
+    # Кнопки нового заказа: возврат средств с подтверждением, открытие заказа и чат.
+    order_keyboard = keyboards.new_order(
+        e.order.id,
+        e.order.buyer_username,
+        e.order.chat_id,
+        account=c.account
+    )
+    Thread(target=c.telegram.send_notification, args=(text, order_keyboard, utils.NotificationTypes.new_order),
            daemon=True).start()
 
 

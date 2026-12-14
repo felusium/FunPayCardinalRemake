@@ -377,38 +377,124 @@ def add_navigation_buttons(keyboard_obj: K, curr_offset: int,
     return keyboard_obj
 
 
-def generate_profile_text(cardinal: Cardinal) -> str:
-    """
-    Генерирует текст с информацией об аккаунте.
 
-    :return: сгенерированный текст с информацией об аккаунте.
-    """
+def _profile_to_rub(cardinal: Cardinal, amount: float, currency_value) -> float | None:
+    """Переводит стоимость оплаченного заказа в рубли."""
+    from FunPayAPI.common.enums import Currency
+
+    try:
+        amount = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if amount <= 0:
+        return 0.0
+
+    code = str(getattr(currency_value, "name", currency_value) or "").upper()
+    if "." in code:
+        code = code.rsplit(".", 1)[-1]
+    if code in ("RUB", "₽", "РУБ", "RUR"):
+        return amount
+    if code in ("UAH", "₴", "ГРН"):
+        rate = currency.get_funpay_uah_rub_rate(getattr(cardinal, "MAIN_CFG", None))
+        return amount / rate if rate > 0 else None
+
+    source_currency = getattr(Currency, code, None)
+    rub_currency = getattr(Currency, "RUB", None)
+    if source_currency is None or rub_currency is None:
+        return None
+    try:
+        rate = float(cardinal.get_exchange_rate(source_currency, rub_currency, min_interval=3600))
+        return amount * rate if rate > 0 else None
+    except Exception:
+        return None
+
+
+def _get_profile_pending_total(cardinal: Cardinal) -> float:
+    """Суммирует оплаченные, но ещё не закрытые продажи со всех страниц."""
     account = cardinal.account
-    balance = cardinal.balance
+    start_from = None
+    locale = None
+    subcategories = None
+    seen_ids = set()
+    total = 0.0
 
-    def line(label: str, sign: str, total: float | None, available: float | None) -> str:
-        total_text = currency.format_amount(total) if total is not None else "?"
-        text = f"    <b>{label}:</b> <code>{total_text} {sign}</code>"
-        if available is not None:
-            text += f", {_('profile_available_label')} <code>{currency.format_amount(available)} {sign}</code>"
-        return text
+    from FunPayAPI.common.enums import OrderStatuses
 
-    lines = [line("RUB", "₽", balance.total_rub, balance.available_rub),
-             line("USD", "$", balance.total_usd, balance.available_usd),
-             line("EUR", "€", balance.total_eur, balance.available_eur)]
-    if currency.get_display_currency(cardinal.MAIN_CFG) == "UAH":
-        rate = currency.get_funpay_uah_rub_rate(cardinal.MAIN_CFG)
-        total = balance.total_rub * rate if balance.total_rub is not None else None
-        available = balance.available_rub * rate if balance.available_rub is not None else None
-        lines.insert(0, line("UAH", "₴", total, available))
-    if balance.deals is not None:
-        deals = currency.format_rub_as_display(balance.deals, cardinal.MAIN_CFG, False)
-        lines.append(_("profile_deals", deals))
-    updated = time.strftime('%H:%M:%S', time.localtime(account.last_update))
-    return (f"{_('profile_title')} <b><i>{escape(account.username)}</i></b>\n\n"
-            f"<b>ID:</b> <code>{account.id}</code>\n"
-            f"<b>{_('profile_balance')}:</b>\n" + "\n".join(lines) +
-            f"\n\n<i>{_('profile_updated')}:</i> <code>{updated}</code>")
+    for page_index in range(25):
+        try:
+            if start_from:
+                time.sleep(0.25)
+            result = account.get_sales(
+                start_from=start_from,
+                include_paid=True,
+                include_closed=False,
+                include_refunded=False,
+                locale=locale,
+                subcategories=subcategories
+            )
+        except Exception:
+            # Не показываем неполную сумму как достоверную.
+            raise
+
+        if isinstance(result, tuple):
+            start_from = result[0] if len(result) > 0 else None
+            orders = result[1] if len(result) > 1 else []
+            locale = result[2] if len(result) > 2 else locale
+            subcategories = result[3] if len(result) > 3 else subcategories
+        else:
+            start_from, orders = None, result or []
+
+        for order in orders or []:
+            if getattr(order, "status", None) != OrderStatuses.PAID:
+                continue
+            order_id = str(getattr(order, "id", "") or "")
+            if order_id and order_id in seen_ids:
+                continue
+            if order_id:
+                seen_ids.add(order_id)
+
+            price = getattr(order, "price", None)
+            if price is None:
+                price = getattr(order, "sum", 0)
+            converted = _profile_to_rub(cardinal, price, getattr(order, "currency", None))
+            if converted is not None:
+                total += converted
+
+        if not start_from:
+            break
+    return total
+
+
+def _profile_number(value) -> str:
+    try:
+        return f"{int(round(float(value))):,}".replace(",", "")
+    except (TypeError, ValueError):
+        return "0"
+
+
+def generate_profile_text(cardinal: Cardinal) -> str:
+    """Возвращает краткую сводку баланса и суммы оплаченных заказов."""
+    balance = getattr(cardinal, "balance", None) or getattr(cardinal.account, "balance", None)
+    if balance is None:
+        balance = cardinal.account.get_api_balance()
+
+    # В первой части показываем общий баланс FunPay в рублях.
+    balance_rub = getattr(balance, "total_rub", None)
+    if balance_rub is None:
+        balance_rub = 0
+
+    try:
+        pending_rub = _get_profile_pending_total(cardinal)
+    except Exception:
+        # Если список продаж временно недоступен, не подменяем сумму нулём.
+        pending_rub = None
+
+    pending_text = _profile_number(pending_rub) if pending_rub is not None else "?"
+    updated = time.strftime("%H:%M:%S", time.localtime())
+    return (
+        f"<b>Баланс:</b> <code>{_profile_number(balance_rub)} + {pending_text}</code>\n"
+        f"<b>Оновлено:</b> <code>{updated}</code>"
+    )
 
 
 def generate_lot_info_text(lot_obj: configparser.SectionProxy) -> str:

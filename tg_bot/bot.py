@@ -386,8 +386,7 @@ class TGBot:
         """
         Отправляет статистику аккаунта.
         """
-        self.bot.send_message(m.chat.id, utils.generate_profile_text(self.cardinal),
-                              reply_markup=skb.REFRESH_BTN())
+        self.bot.send_message(m.chat.id, utils.generate_profile_text(self.cardinal))
 
     def manage_trash_filters(self, m: Message):
         """
@@ -580,7 +579,7 @@ class TGBot:
 
         self.bot.delete_message(new_msg.chat.id, new_msg.id)
         self.bot.edit_message_text(utils.generate_profile_text(self.cardinal), c.message.chat.id,
-                                   c.message.id, reply_markup=skb.REFRESH_BTN())
+                                   c.message.id)
 
     def _withdraw_key(self, chat_id: int, user_id: int) -> tuple[int, int]:
         return chat_id, user_id

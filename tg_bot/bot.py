@@ -558,22 +558,8 @@ class TGBot:
                               disable_web_page_preview=True)
 
     def update_profile(self, c: CallbackQuery):
-        new_msg = self.bot.send_message(c.message.chat.id, _("updating_profile"))
-        try:
-            # Один запрос /api/account/get: общий баланс и баланс сделок.
-            # Не загружаем каталог и не перебираем публичные лоты ради доступного баланса.
-            balance = self.cardinal.account.get_api_balance()
-            self.cardinal.balance = balance
-            utils.set_profile_cache(self.cardinal, balance)
-        except Exception:
-            self.bot.edit_message_text(_("profile_updating_error"), new_msg.chat.id, new_msg.id)
-            logger.debug("TRACEBACK", exc_info=True)
-            self.bot.answer_callback_query(c.id)
-            return
-
-        self.bot.delete_message(new_msg.chat.id, new_msg.id)
-        self.bot.edit_message_text(utils.generate_profile_text(self.cardinal), c.message.chat.id,
-                                   c.message.id)
+        self.bot.answer_callback_query(c.id, _("updating_profile"))
+        utils.request_profile_refresh(self.cardinal, self.bot, c.message.chat.id, c.message.message_id, force=True)
 
     def _withdraw_key(self, chat_id: int, user_id: int) -> tuple[int, int]:
         return chat_id, user_id

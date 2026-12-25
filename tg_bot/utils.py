@@ -21,6 +21,7 @@ import threading
 import Utils.cardinal_tools
 from Utils import currency
 from FunPayAPI.common.utils import interlocutor_id_from_node_name, node_name_from_ids
+from FunPayAPI.common.enums import Currency, OrderStatuses
 from tg_bot import CBT
 from locales.localizer import Localizer
 
@@ -388,6 +389,8 @@ def _profile_number(value) -> str:
 
 # /profile: долгий запрос списка продаж выполняется в фоне, а не в Telegram-обработчике.
 _PROFILE_CACHE_TTL_SECONDS = 60
+_PROFILE_SALES_MAX_PAGES = 25
+_PROFILE_SALES_PAGE_DELAY_SECONDS = 0.35
 _PROFILE_CACHE = {}
 _PROFILE_REFRESHING = set()
 _PROFILE_WAITERS = {}
@@ -409,44 +412,65 @@ def _profile_balance_rub(cardinal: Cardinal, balance_obj=None) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        balance = float(value)
+        return balance if math.isfinite(balance) else None
     except (TypeError, ValueError):
         return None
 
 
-def _profile_deals_rub(balance_obj) -> float | None:
-    """Возвращает баланс средств в сделках из того же API-ответа."""
-    value = getattr(balance_obj, "deals", None)
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+def _profile_open_sales(cardinal: Cardinal) -> tuple[float, int, bool]:
+    totals = {}
+    order_ids, cursors = set(), set()
+    cursor = locale = subcategories = None
+    for page in range(_PROFILE_SALES_MAX_PAGES):
+        if page:
+            time.sleep(_PROFILE_SALES_PAGE_DELAY_SECONDS)
+        cursor, sales, locale, subcategories = cardinal.account.get_sales(
+            start_from=cursor, include_paid=True, include_closed=False, include_refunded=False,
+            state="paid", locale=locale, subcategories=subcategories)
+        for order in sales:
+            if order.status != OrderStatuses.PAID or order.id in order_ids:
+                continue
+            if not order.id:
+                raise ValueError("Paid sale has no order ID.")
+            amount = float(order.price)
+            if not math.isfinite(amount) or amount < 0:
+                raise ValueError("Paid sale has an invalid price.")
+            order_ids.add(order.id)
+            totals[order.currency] = totals.get(order.currency, 0.0) + amount
+        if not cursor:
+            break
+        if cursor in cursors:
+            raise RuntimeError("FunPay repeated the sales cursor.")
+        cursors.add(cursor)
+    total_rub = 0.0
+    for unit, amount in totals.items():
+        if unit == Currency.RUB or not amount:
+            total_rub += amount
+        else:
+            if unit not in (Currency.USD, Currency.EUR):
+                raise ValueError("Unknown paid sale currency.")
+            rate = float(cardinal.get_exchange_rate(unit, Currency.RUB, min_interval=3600))
+            if not math.isfinite(rate) or rate <= 0:
+                raise ValueError("Invalid paid sale exchange rate.")
+            total_rub += amount * rate
+    if not math.isfinite(total_rub):
+        raise ValueError("Paid sales total is not finite.")
+    return total_rub, len(order_ids), bool(cursor)
 
 
-def set_profile_cache(cardinal: Cardinal, balance_obj) -> None:
-    """Сохраняет данные профиля, уже полученные одним запросом к API FunPay."""
-    key = _profile_cache_key(cardinal)
-    data = {
-        "balance_rub": _profile_balance_rub(cardinal, balance_obj),
-        "pending_rub": _profile_deals_rub(balance_obj),
-        "updated_at": time.time(),
-    }
-    with _PROFILE_LOCK:
-        _PROFILE_CACHE[key] = data
-
-
-def _profile_text_from_data(balance_rub, pending_rub, updated_at) -> str:
+def _profile_text_from_data(balance_rub, pending_rub, updated_at, pending_count=None, partial=False) -> str:
     balance_text = _profile_number(balance_rub) if balance_rub is not None else "?"
     pending_text = _profile_number(pending_rub) if pending_rub is not None else "..."
+    count_text = str(pending_count) if pending_count is not None else "..."
+    suffix = "+" if partial else ""
     if updated_at:
         updated = time.strftime("%H:%M:%S", time.localtime(updated_at))
     else:
         updated = "--:--:--"
     return (
         f"<b>Баланс:</b> <code>{balance_text}</code>\n"
-        f"<b>У угодах:</b> <code>{pending_text}</code>\n"
+        f"<b>В угодах:</b> <code>{pending_text}{suffix} | {count_text}{suffix}</code>\n"
         f"<b>Оновлено:</b> <code>{updated}</code>"
     )
 
@@ -463,7 +487,8 @@ def generate_profile_text(cardinal: Cardinal) -> str:
 
     if data is not None:
         return _profile_text_from_data(
-            data.get("balance_rub"), data.get("pending_rub"), data.get("updated_at")
+            data.get("balance_rub", _profile_balance_rub(cardinal)), data.get("pending_rub"), data.get("updated_at"),
+            data.get("pending_count"), data.get("pending_partial", False)
         )
 
     # При первом вызове показываем имеющийся в памяти баланс; данные сделок
@@ -472,33 +497,33 @@ def generate_profile_text(cardinal: Cardinal) -> str:
 
 
 def _refresh_profile_worker(cardinal: Cardinal, key: str) -> None:
-    """Обновляет общий баланс и баланс сделок одним API-запросом в фоне."""
+    """Сохраняет сумму и число сделок из одного и того же обхода продаж."""
+    data = {}
     try:
-        account = cardinal.account
-
-        # Один запрос /api/account/get возвращает и общий баланс, и баланс сделок.
-        # Не вызываем get_sales() и get_balance(): они создают дополнительные запросы.
-        fresh_balance = account.get_api_balance()
-        cardinal.balance = fresh_balance
-        new_data = {
-            "balance_rub": _profile_balance_rub(cardinal, fresh_balance),
-            "pending_rub": _profile_deals_rub(fresh_balance),
-            "updated_at": time.time(),
-        }
-        with _PROFILE_LOCK:
-            _PROFILE_CACHE[key] = new_data
-    except Exception:
-        # При ошибке сохраняем прежний кеш, если он есть.
-        new_data = None
+        try:
+            fresh_balance = cardinal.account.get_api_balance()
+            cardinal.balance = fresh_balance
+            balance = _profile_balance_rub(cardinal, fresh_balance)
+            if balance is not None:
+                data["balance_rub"] = balance
+        except Exception:
+            pass  # Keep the previous total if the independent balance request failed.
+        try:
+            amount, count, partial = _profile_open_sales(cardinal)
+            data.update(pending_rub=amount, pending_count=count, pending_partial=partial, updated_at=time.time())
+        except Exception:
+            pass  # A failed page never replaces a previously complete amount and count.
     finally:
         with _PROFILE_LOCK:
             waiters = _PROFILE_WAITERS.pop(key, [])
             _PROFILE_REFRESHING.discard(key)
-            cached = _PROFILE_CACHE.get(key)
+            cached = {**_PROFILE_CACHE.get(key, {}), **data, "attempted_at": time.time()}
+            _PROFILE_CACHE[key] = cached
 
-        if cached:
+        if waiters:
             text = _profile_text_from_data(
-                cached.get("balance_rub"), cached.get("pending_rub"), cached.get("updated_at")
+                cached.get("balance_rub", _profile_balance_rub(cardinal)), cached.get("pending_rub"),
+                cached.get("updated_at"), cached.get("pending_count"), cached.get("pending_partial", False)
             )
             for bot, chat_id, message_id in waiters:
                 try:
@@ -510,16 +535,19 @@ def _refresh_profile_worker(cardinal: Cardinal, key: str) -> None:
                     pass
 
 
-def request_profile_refresh(cardinal: Cardinal, bot, chat_id: int, message_id: int) -> None:
+def request_profile_refresh(cardinal: Cardinal, bot, chat_id: int, message_id: int, *, force=False) -> None:
     """Запускает фоновое обновление /profile, не задерживая ответ команды."""
     key = _profile_cache_key(cardinal)
     now = time.time()
     with _PROFILE_LOCK:
         cached = _PROFILE_CACHE.get(key)
-        if cached and now - cached.get("updated_at", 0) < _PROFILE_CACHE_TTL_SECONDS:
+        if cached and not force and now - cached.get("attempted_at", 0) < _PROFILE_CACHE_TTL_SECONDS:
             return
 
-        _PROFILE_WAITERS.setdefault(key, []).append((bot, chat_id, message_id))
+        waiter = (bot, chat_id, message_id)
+        waiters = _PROFILE_WAITERS.setdefault(key, [])
+        if waiter not in waiters:
+            waiters.append(waiter)
         if key in _PROFILE_REFRESHING:
             return
         _PROFILE_REFRESHING.add(key)
